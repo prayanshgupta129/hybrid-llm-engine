@@ -135,6 +135,10 @@ Colab:
 # Cell 2 — benchmark all four modes (Runtime -> Change runtime -> T4 GPU)
 !python benchmarks/run_bench.py --device cuda --max-new-tokens 128
 
+# Cell 2b — long-context run: ~2k-token prompt forces KV eviction past its
+# 260-token budget so VRAM savings vs baseline become visible
+!python benchmarks/run_bench.py --device cuda --max-new-tokens 128 --long-context
+
 # Cell 3 — plot
 !python benchmarks/plot_results.py
 ```
@@ -144,6 +148,7 @@ Kaggle (GPU T4, in a notebook cell):
 ```bash
 pip install -r requirements.txt
 python benchmarks/run_bench.py --device cuda --max-new-tokens 128
+python benchmarks/run_bench.py --device cuda --max-new-tokens 128 --long-context
 python benchmarks/plot_results.py
 ```
 
@@ -170,6 +175,37 @@ Run `python benchmarks/run_bench.py` then fill in:
 
 Charts are written to `benchmarks/figures/*.png` by `plot_results.py`
 (throughput, TTFT, VRAM, acceptance rate, perplexity).
+
+> **Tip:** on short prompts KV eviction rarely fires (the default budget is
+> 260 tokens). Pass `--long-context` to benchmark a ~2k-token prompt where
+> eviction actually engages and VRAM savings vs baseline are measurable.
+
+### Honest systems trade-offs
+
+These results are real, but they come with caveats worth understanding:
+
+* **Eager-attention overhead.** `kv_eviction` and `hybrid` modes set
+  `attn_implementation="eager"` because `output_attentions=True` is required
+  to score KV positions — SDPA does not return attention weights. Eager
+  attention materialises the full `(heads, q, kv)` score matrix, which is
+  slower and more memory-hungry than the fused SDPA kernel, *especially on
+  long sequences*. Expect `kv_eviction`-only throughput to be **at or below**
+  baseline on short contexts; its win is bounded VRAM, not speed.
+* **Draft/target size ratio.** Speculative decoding only pays off when the
+  draft is *much* cheaper per token than the target *and* its proposals are
+  accepted. 0.5B→3B is a ~6x parameter ratio with typically ~70-85% greedy
+  acceptance — good. Pushing the target to 7B improves the ratio but also
+  raises the verification-pass cost; pushing the draft to 1.5B+ erodes it.
+  Tune `--draft-k`: larger K means fewer verification rounds but more wasted
+  compute on rejection.
+* **Eviction quality cost.** Aggressive budgets (`--heavy-hitter-budget`,
+  `--recent-window`) trade perplexity for memory. The benchmark's
+  perplexity probe quantifies this — expect a small rise on long documents,
+  near-zero on short ones.
+* **Speculative + eviction interaction.** In `hybrid` mode the draft cache is
+  evicted too, so draft proposals degrade slightly on very long contexts;
+  acceptance rate may dip vs pure `speculative`. This is the honest
+  three-way trade: speed vs memory vs quality.
 
 ## API
 
@@ -201,6 +237,7 @@ Everything is swappable via CLI flags / API / `engine.factory.build_engine`:
 | `--sink-size` | `4` | attention-sink positions kept |
 | `--heavy-hitter-budget` | `128` | top-attention middle positions kept |
 | `--recent-window` | `128` | trailing positions kept |
+| `--long-context` | off | bench a ~2k-token prompt so eviction fires |
 | `--mock` | off | tiny random models for tests/CI |
 
 ## Telemetry
